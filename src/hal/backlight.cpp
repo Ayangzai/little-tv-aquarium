@@ -3,7 +3,7 @@
 #include <Arduino.h>
 
 #include "config.h"
-#include "anim_math.h"
+#include "engine/anim_math.h"
 
 static const int BACKLIGHT_CHANNEL = 0;
 static const int BACKLIGHT_FREQ_HZ = 1000;
