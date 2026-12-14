@@ -44,6 +44,7 @@
 ```
 .
 ├── platformio.ini          # PlatformIO 工程配置
+├── DEPENDENCIES.md         # 依赖库清单（无第三方库，详见内文）
 ├── src/
 │   ├── main.cpp            # 主循环（25ms 节拍、手势、喂食）
 │   ├── config.h            # 引脚 / 帧率 / 对象池常量
@@ -53,6 +54,10 @@
 ├── test/host/main.cpp      # PC 端逻辑自测（不依赖硬件）
 └── docs/demo.gif           # 4.5 秒循环效果预览
 ```
+
+## 依赖
+
+本工程**零第三方库**：ST7789 与 MPU6050 驱动均为自研，唯一外部依赖是 Arduino 框架自带的 `SPI` / `Wire`（随框架自动提供）。完整依赖表见 [DEPENDENCIES.md](DEPENDENCIES.md)。烧录只需装 PlatformIO，无需手动装任何库。
 
 ## 编译与验证
 
