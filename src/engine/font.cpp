@@ -152,8 +152,9 @@ int fontTextWidth(const char *text, int scale)
 
 /* ---------- 亚像素抗锯齿绘制 ---------- */
 
-/* 固定覆盖缓冲：字符最大 5*3 x 7*3 点，sx<=1 时更小，48x40 足够。零动态分配。 */
-static uint8_t s_cov[48 * 40];
+/* 固定覆盖缓冲：字符最大 5*1.8 x 7*1.8 点（头部 1.8 倍、身体 1.25 倍），
+ * 即约 11x14 像素，24x24 已留足余量；相比原 48x40(1920B) 省 1.3KB DRAM。零动态分配。 */
+static uint8_t s_cov[24 * 24];
 
 static void blendAdd565(uint16_t *fb, int x, int y, uint16_t color, int alpha)
 {
@@ -180,8 +181,8 @@ void fontDrawCharAA(uint16_t *fb, char c, float x, float y, float sx, float sy,
     int x0 = (int)floorf(x), y0 = (int)floorf(y);
     int w = (int)(5.0f * sx + 2.0f);
     int h = (int)(7.0f * sy + 2.0f);
-    if (w > 48) w = 48;
-    if (h > 40) h = 40;
+    if (w > 24) w = 24;
+    if (h > 24) h = 24;
 
     /* 逐输出像素累计字形覆盖：点阵块按面积重叠累加，天然亚像素平滑。 */
     for (int i = 0; i < w * h; ++i) s_cov[i] = 0;
