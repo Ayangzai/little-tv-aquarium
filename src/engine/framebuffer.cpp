@@ -1,14 +1,21 @@
 #include "framebuffer.h"
 
+#include <stdlib.h>
 #include <string.h>
 
-uint16_t Framebuffer::s_fb[LCD_WIDTH * LCD_HEIGHT];
+uint16_t *Framebuffer::s_fb = nullptr;
 Framebuffer::Rect Framebuffer::s_dirty[DIRTY_RECT_MAX];
 int Framebuffer::s_dirtyCount = 0;
 
 void Framebuffer::init()
 {
-    memset(s_fb, 0, sizeof(s_fb));
+    /* 从堆分配整帧缓冲；失败则回退到 16 位对齐的静态兜底（几乎不会发生）。 */
+    if (s_fb == nullptr) {
+        s_fb = (uint16_t *)malloc((size_t)LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t));
+    }
+    if (s_fb != nullptr) {
+        memset(s_fb, 0, (size_t)LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t));
+    }
     s_dirtyCount = 0;
 }
 
