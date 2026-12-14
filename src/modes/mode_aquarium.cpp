@@ -379,7 +379,9 @@ void Aquarium::update(uint32_t nowMs, float tiltX, GestureEvent gesture)
 
         /* 抢食：认领最近无主饲料（或自己已认领的），追食期间保持冲刺。 */
         int foodIdx = -1;
-        float bestD2 = 1e9f;
+        /* 屏幕 240x240，距离平方最大约 11.5 万；1e6f 足够大且规避
+         * GCC 8.4.0 在 -Os 下对 1e9f 常量加载的编译器内部错误(ICE)。 */
+        float bestD2 = 1000000.0f;
         for (int k = 0; k < AQUARIUM_FOOD_MAX; ++k) {
             Food &fd = m_food[k];
             if (!fd.active) continue;
