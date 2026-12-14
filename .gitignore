@@ -1,0 +1,15 @@
+# PlatformIO 编译产物
+.pio/
+.pio_build.log
+
+# 测试/构建中间产物
+*.o
+*.exe
+*.pdb
+*.bin
+frames.bin
+frame_*.ppm
+
+# 编辑器
+.vscode/
+.idea/
