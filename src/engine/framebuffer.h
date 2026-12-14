@@ -25,7 +25,10 @@ public:
     void commit(void (*flush)(int, int, int, int, const uint16_t *));
 
 private:
-    static uint16_t s_fb[LCD_WIDTH * LCD_HEIGHT];
+    /* 帧缓冲改为堆分配：ESP32 静态 dram0_0_seg 仅 121.7KB，
+     * 113KB 的整帧缓冲若放静态 .bss 会挤爆静态数据区。
+     * 改用 malloc 从堆（约 200KB）分配，静态段只留少量元数据。 */
+    static uint16_t *s_fb;
     static Rect s_dirty[DIRTY_RECT_MAX];
     static int s_dirtyCount;
 };
