@@ -81,6 +81,14 @@ pio run
 pio run -t upload
 ```
 
+## Arduino IDE 展示版（无 MPU6050）
+
+`arduino_display/` 目录下提供了一份**单文件 Arduino 草图**，只依赖 `Adafruit GFX`、`Adafruit ST7789` 和 `SPI`，完全不使用 MPU6050：只循环播放鱼缸画面（鱼群 / 水母 / 气泡 / 水草 / 珊瑚 / 水底渐变），没有倾斜、晃动与敲击喂食。
+
+![展示版预览](arduino_display/preview/demo_display.gif)
+
+用 Arduino IDE 打开 `arduino_display/aquarium_display.ino`，开发板选 **ESP32 Dev Module**，库管理器装好 Adafruit GFX + Adafruit ST7789 后直接上传即可。详见 [arduino_display/README.md](arduino_display/README.md)。
+
 ## PC 端自测（可选）
 
 无需硬件，验证动画逻辑与敲击判定。用任意 C++17 编译器，例如在仓库根目录：
