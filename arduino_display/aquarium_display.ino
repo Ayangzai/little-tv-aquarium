@@ -4,8 +4,13 @@
  * 硬件（按原理图核对）：ESP32-PICO-D4，240MHz，320KB SRAM，4MB Flash
  *   + LCD-240x240（ST7789，12P SPI）
  * 接线：SCK=IO18  MOSI=IO23  DC=IO2  RES=IO4  CS 直接接地(GND)  背光=IO5
- * 内存策略：单帧缓冲 240*240*2=115200B 走堆分配（不占静态 DRAM），
- *           点阵字模 / Q14 正弦表 / 鱼种字符串全部放 Flash 常量区。
+ *
+ * 内存方案（针对 320KB SRAM / 4MB Flash 的确定性方案）：
+ *   - 不做整屏 240*240 帧缓冲：115200B 既超过静态 DRAM 余量（dram0_0_seg 溢出），
+ *     启动后的堆里也没有 115KB 连续块（freeHeap 大但 malloc 仍失败）。
+ *   - 改用一块静态条带缓冲 s_band[240*120] = 57600B：每帧分上/下两条带，
+ *     逐带完整重绘并刷屏，全程零动态分配，内存占用固定可预期。
+ *   - Q14 正弦表 / 5x7 字模 / 鱼种字符串全部放 Flash 常量区。
  *
  * 依赖库（Arduino IDE → 管理库 里安装）：
  *   - Adafruit GFX Library
@@ -38,8 +43,8 @@
 #define LCD_WIDTH             240
 #define LCD_HEIGHT            240
 #define LCD_SPI_HZ            40000000L
-#define FRAME_PERIOD_MS       25       /* 40 FPS 节拍 */
-#define DIRTY_RECT_MAX        16
+#define BAND_H                120      /* 条带高度：240/120 = 2 条带 */
+#define FRAME_PERIOD_MS       33       /* 30 FPS 节拍（整屏重绘 + 刷屏） */
 
 /* 鱼缸对象池 */
 #define AQUARIUM_FISH_MAX     6
@@ -49,10 +54,14 @@
 /* 硬件内存预算（原理图：ESP32-PICO-D4，320KB SRAM / 4MB Flash） */
 #define HW_RAM_BYTES          (320UL * 1024UL)
 #define HW_FLASH_BYTES        (4UL * 1024UL * 1024UL)
-#define FRAMEBUFFER_BYTES     ((uint32_t)LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t))  /* 115200 B */
-#define HEAP_SAFETY_MARGIN    16384UL
+#define BAND_BYTES            ((uint32_t)LCD_WIDTH * BAND_H * sizeof(uint16_t))  /* 57600 B */
 
 static Adafruit_ST7789 tft = Adafruit_ST7789(PIN_LCD_CS, PIN_LCD_DC, PIN_LCD_RES);
+
+/* 静态条带帧缓冲（DRAM .bss，57600B，4 字节对齐）：一次渲染 240x120 条带。
+ * s_bandY0 为当前条带顶部的全局 y 坐标（0 或 120），各绘制函数据此做 y 偏移和裁剪。 */
+static uint16_t s_band[LCD_WIDTH * BAND_H] __attribute__((aligned(4)));
+static int s_bandY0 = 0;
 
 static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -213,6 +222,7 @@ static void fontDrawChar(uint16_t *fb, char c, int x, int y, int scale, uint16_t
     int index = fontIndex(c);
     if (index < 0 || index >= FONT_GLYPH_COUNT) return;
 
+    const int by0 = s_bandY0, by1 = s_bandY0 + BAND_H;
     const uint8_t *rows = FONT_BITS[index];
     for (int row = 0; row < 7; ++row) {
         uint8_t bits = rows[row];
@@ -220,11 +230,11 @@ static void fontDrawChar(uint16_t *fb, char c, int x, int y, int scale, uint16_t
             if ((bits & (1u << (4 - col))) == 0) continue;
             for (int sy = 0; sy < scale; ++sy) {
                 int py = y + row * scale + sy;
-                if (py < 0 || py >= LCD_HEIGHT) continue;
+                if (py < by0 || py >= by1) continue;
                 for (int sx = 0; sx < scale; ++sx) {
                     int px = x + col * scale + sx;
                     if (px < 0 || px >= LCD_WIDTH) continue;
-                    fb[(size_t)py * LCD_WIDTH + px] = color;
+                    fb[(size_t)(py - by0) * LCD_WIDTH + px] = color;
                 }
             }
         }
@@ -245,15 +255,16 @@ static void fontDrawText(uint16_t *fb, const char *text, int x, int y, int scale
 
 static void blendAdd565(uint16_t *fb, int x, int y, uint16_t color, int alpha)
 {
-    if (alpha <= 0 || x < 0 || x >= LCD_WIDTH || y < 0 || y >= LCD_HEIGHT) return;
+    if (alpha <= 0 || x < 0 || x >= LCD_WIDTH || y < s_bandY0 || y >= s_bandY0 + BAND_H) return;
     if (alpha > 255) alpha = 255;
-    uint16_t dst = fb[(size_t)y * LCD_WIDTH + x];
+    uint16_t *p = &fb[(size_t)(y - s_bandY0) * LCD_WIDTH + x];
+    uint16_t dst = *p;
     int sr = (color >> 11) & 0x1F, sg = (color >> 5) & 0x3F, sb = color & 0x1F;
     int dr = (dst >> 11) & 0x1F, dg = (dst >> 5) & 0x3F, db = dst & 0x1F;
     int r = dr + (sr - dr) * alpha / 255;
     int g = dg + (sg - dg) * alpha / 255;
     int b = db + (sb - db) * alpha / 255;
-    fb[(size_t)y * LCD_WIDTH + x] = (uint16_t)((r << 11) | (g << 5) | b);
+    *p = (uint16_t)((r << 11) | (g << 5) | b);
 }
 
 /* 覆盖缓冲：最大字号 1.8 时单字符最多 11x14 像素，取 12x16 即可覆盖（192B，零动态分配）。 */
@@ -269,6 +280,8 @@ static void fontDrawCharAA(uint16_t *fb, char c, float x, float y, float sx, flo
     if (sx < 0.05f) sx = 0.05f;
     if (sy < 0.5f) sy = 0.5f;
     if (sy > 3.5f) sy = 3.5f;
+    /* 整个字形的纵向范围都不在当前条带内就跳过（省去覆盖率计算）。 */
+    if (y + 7.0f * sy + 2.0f <= (float)s_bandY0 || y >= (float)(s_bandY0 + BAND_H)) return;
 
     int x0 = (int)floorf(x), y0 = (int)floorf(y);
     int w = (int)(5.0f * sx + 2.0f);
@@ -310,122 +323,6 @@ static void fontDrawCharAA(uint16_t *fb, char c, float x, float y, float sx, flo
         }
     }
 }
-
-/* ======================== 帧缓冲 + 脏矩形 ======================== */
-
-class Framebuffer
-{
-public:
-    struct Rect {
-        int16_t x, y, w, h;
-    };
-
-    void init()
-    {
-        /* 帧缓冲走堆分配：整帧 240*240*2 = 115200 字节，不占静态 DRAM 段。 */
-        if (fb_ == nullptr) {
-            fb_ = (uint16_t *)malloc((size_t)LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t));
-        }
-        if (fb_ != nullptr) {
-            memset(fb_, 0, (size_t)LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t));
-        }
-        dirtyCount_ = 0;
-    }
-
-    uint16_t *data()
-    {
-        return fb_;
-    }
-
-    void markDirty(int x, int y, int w, int h)
-    {
-        if (x < 0) { w += x; x = 0; }
-        if (y < 0) { h += y; y = 0; }
-        if (x >= LCD_WIDTH || y >= LCD_HEIGHT || w <= 0 || h <= 0) return;
-        if (x + w > LCD_WIDTH)  w = LCD_WIDTH - x;
-        if (y + h > LCD_HEIGHT) h = LCD_HEIGHT - y;
-
-        if (dirtyCount_ < DIRTY_RECT_MAX) {
-            dirty_[dirtyCount_].x = (int16_t)x;
-            dirty_[dirtyCount_].y = (int16_t)y;
-            dirty_[dirtyCount_].w = (int16_t)w;
-            dirty_[dirtyCount_].h = (int16_t)h;
-            ++dirtyCount_;
-        } else {
-            /* 队列满：退化为覆盖全部变化的包围盒，保证不漏刷。 */
-            for (int i = 0; i < dirtyCount_; ++i) {
-                int x0 = dirty_[i].x;
-                int y0 = dirty_[i].y;
-                int x1 = x0 + dirty_[i].w;
-                int y1 = y0 + dirty_[i].h;
-                if (x < x0) x0 = x;
-                if (y < y0) y0 = y;
-                if (x + w > x1) x1 = x + w;
-                if (y + h > y1) y1 = y + h;
-                dirty_[i].x = (int16_t)x0;
-                dirty_[i].y = (int16_t)y0;
-                dirty_[i].w = (int16_t)(x1 - x0);
-                dirty_[i].h = (int16_t)(y1 - y0);
-            }
-        }
-
-        /* 合并相交矩形，减少 SPI 事务次数。 */
-        bool merged;
-        do {
-            merged = false;
-            for (int i = 0; i < dirtyCount_ && !merged; ++i) {
-                for (int j = i + 1; j < dirtyCount_; ++j) {
-                    int ax0 = dirty_[i].x;
-                    int ay0 = dirty_[i].y;
-                    int ax1 = ax0 + dirty_[i].w;
-                    int ay1 = ay0 + dirty_[i].h;
-                    int bx0 = dirty_[j].x;
-                    int by0 = dirty_[j].y;
-                    int bx1 = bx0 + dirty_[j].w;
-                    int by1 = by0 + dirty_[j].h;
-
-                    if (ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1) {
-                        int x0 = ax0 < bx0 ? ax0 : bx0;
-                        int y0 = ay0 < by0 ? ay0 : by0;
-                        int x1 = ax1 > bx1 ? ax1 : bx1;
-                        int y1 = ay1 > by1 ? ay1 : by1;
-                        dirty_[i].x = (int16_t)x0;
-                        dirty_[i].y = (int16_t)y0;
-                        dirty_[i].w = (int16_t)(x1 - x0);
-                        dirty_[i].h = (int16_t)(y1 - y0);
-                        for (int k = j; k + 1 < dirtyCount_; ++k) {
-                            dirty_[k] = dirty_[k + 1];
-                        }
-                        --dirtyCount_;
-                        merged = true;
-                        break;
-                    }
-                }
-            }
-        } while (merged);
-    }
-
-    void clearDirty()
-    {
-        dirtyCount_ = 0;
-    }
-
-    void commit(void (*flush)(int, int, int, int, const uint16_t *))
-    {
-        for (int i = 0; i < dirtyCount_; ++i) {
-            flush(dirty_[i].x, dirty_[i].y, dirty_[i].w, dirty_[i].h, fb_);
-        }
-        clearDirty();
-    }
-
-    const Rect &dirtyRect(int index) const { return dirty_[index]; }
-    int dirtyCount() const { return dirtyCount_; }
-
-private:
-    uint16_t *fb_ = nullptr;
-    Rect dirty_[DIRTY_RECT_MAX];
-    int dirtyCount_ = 0;
-};
 
 /* ======================== 鱼缸画面 ======================== */
 
@@ -475,29 +372,31 @@ static uint16_t shadeColor(uint16_t c, int level)
 /* 加色混合：荧光、高光用，只增不减，模拟发光体。 */
 static inline void addGlow(uint16_t *fb, int x, int y, int dr, int dg, int db)
 {
-    if (x < 0 || x >= LCD_WIDTH || y < 0 || y >= LCD_HEIGHT) return;
-    uint16_t c = fb[(size_t)y * LCD_WIDTH + x];
+    if (x < 0 || x >= LCD_WIDTH || y < s_bandY0 || y >= s_bandY0 + BAND_H) return;
+    uint16_t *p = &fb[(size_t)(y - s_bandY0) * LCD_WIDTH + x];
+    uint16_t c = *p;
     int r = (int)((c >> 11) & 0x1F) + dr;
     int g = (int)((c >> 5) & 0x3F) + dg;
     int b = (int)(c & 0x1F) + db;
     if (r > 31) r = 31;
     if (g > 63) g = 63;
     if (b > 31) b = 31;
-    fb[(size_t)y * LCD_WIDTH + x] = (uint16_t)((r << 11) | (g << 5) | b);
+    *p = (uint16_t)((r << 11) | (g << 5) | b);
 }
 
 /* 抗锯齿 alpha 混合：气泡等亚像素图元用。 */
 static inline void blendPixel(uint16_t *fb, int x, int y, uint16_t color, int alpha)
 {
-    if (alpha <= 0 || x < 0 || x >= LCD_WIDTH || y < 0 || y >= LCD_HEIGHT) return;
+    if (alpha <= 0 || x < 0 || x >= LCD_WIDTH || y < s_bandY0 || y >= s_bandY0 + BAND_H) return;
     if (alpha > 255) alpha = 255;
-    uint16_t dst = fb[(size_t)y * LCD_WIDTH + x];
+    uint16_t *p = &fb[(size_t)(y - s_bandY0) * LCD_WIDTH + x];
+    uint16_t dst = *p;
     int sr = (color >> 11) & 0x1F, sg = (color >> 5) & 0x3F, sb = color & 0x1F;
     int dr = (dst >> 11) & 0x1F, dg = (dst >> 5) & 0x3F, db = dst & 0x1F;
     int r = dr + (sr - dr) * alpha / 255;
     int g = dg + (sg - dg) * alpha / 255;
     int b = db + (sb - db) * alpha / 255;
-    fb[(size_t)y * LCD_WIDTH + x] = (uint16_t)((r << 11) | (g << 5) | b);
+    *p = (uint16_t)((r << 11) | (g << 5) | b);
 }
 
 /* 珊瑚：简约枝状剪影，根部深、梢部亮，梢头带缓慢呼吸的荧光点。
@@ -530,7 +429,7 @@ static void drawCorals(uint16_t *fb, int x, int y, int w, int h, uint8_t lightPh
 {
     for (int ci = 0; ci < CORAL_COUNT; ++ci) {
         const CoralDef &c = CORALS[ci];
-        /* 包围盒粗筛：脏区不沾珊瑚就直接跳过。 */
+        /* 条带粗筛：当前条带不经过珊瑚就直接跳过。 */
         if (c.baseX + 12 < x || c.baseX - 12 >= x + w) continue;
         if (c.baseY + 2 < y || c.baseY - c.height - 3 >= y + h) continue;
 
@@ -550,11 +449,11 @@ static void drawCorals(uint16_t *fb, int x, int y, int w, int h, uint8_t lightPh
                             * (4 * hgt * hgt / (c.height * c.height))) >> 14;
                 px += sway;
                 if (px < x || px >= x + w || py < y || py >= y + h) continue;
-                if (px < 0 || px >= LCD_WIDTH || py < 0 || py >= LCD_HEIGHT) continue;
+                if (px < 0 || px >= LCD_WIDTH || py < s_bandY0 || py >= s_bandY0 + BAND_H) continue;
                 /* 根深梢亮：亮度随离底高度从 110 渐变到 255。 */
                 int level = 110 + hgt * 145 / c.height;
                 if (level > 255) level = 255;
-                fb[(size_t)py * LCD_WIDTH + px] = shadeColor(c.color, level);
+                fb[(size_t)(py - s_bandY0) * LCD_WIDTH + px] = shadeColor(c.color, level);
             }
             /* 枝梢荧光点：只给末端枝段，随光相位缓慢呼吸，位置跟随枝梢轻摆。 */
             if (sg.y1 <= -13) {
@@ -580,7 +479,7 @@ static void drawCorals(uint16_t *fb, int x, int y, int w, int h, uint8_t lightPh
 class Aquarium
 {
 public:
-    void init(Framebuffer &fb)
+    void init()
     {
         m_lightPhase = 0;
 
@@ -611,8 +510,6 @@ public:
             f.dartTimer = 0;
             f.brightness = 230;
             f.flip = (i & 1) != 0;
-            f.px = f.py = f.pw = f.ph = 0;
-            f.drawn = false;
         }
 
         for (int i = 0; i < AQUARIUM_BUBBLE_MAX; ++i) {
@@ -624,8 +521,6 @@ public:
             b.vy = b.term * 0.4f;
             b.radius = (b.scale == 2) ? 4.6f : 2.2f + (float)(randNext() % 10) / 10.0f;
             b.phase = (uint8_t)randRange(0, 255);
-            b.px = b.py = b.pw = b.ph = 0;
-            b.drawn = false;
         }
 
         static const int WEED_X[AQUARIUM_WEED_MAX] = {38, 86, 144, 206};
@@ -635,13 +530,8 @@ public:
             weed.baseX = WEED_X[i];
             weed.height = WEED_H[i];
             weed.phase = (uint8_t)randRange(0, 255);
-            weed.px = weed.py = weed.pw = weed.ph = 0;
-            weed.drawn = false;
         }
 
-        uint16_t *data = fb.data();
-        paintBackground(data, 0, 0, LCD_WIDTH, LCD_HEIGHT);
-        fb.markDirty(0, 0, LCD_WIDTH, LCD_HEIGHT);
     }
 
     void update()
@@ -801,32 +691,13 @@ public:
         }
     }
 
-    void render(Framebuffer &fb)
+    /* 只渲染当前条带 s_bandY0..s_bandY0+BAND_H-1：整带重绘，无需擦旧帧。 */
+    void render()
     {
-        uint16_t *data = fb.data();
+        uint16_t *data = s_band;
 
-        /* 擦除上一帧的旧位置，再把新位置画上去（脏矩形局部刷新）。 */
-        for (int i = 0; i < AQUARIUM_FISH_MAX; ++i) {
-            Fish &f = m_fish[i];
-            if (!f.drawn) continue;
-            paintBackground(data, f.px, f.py, f.pw, f.ph);
-            fb.markDirty(f.px, f.py, f.pw, f.ph);
-            f.drawn = false;
-        }
-        for (int i = 0; i < AQUARIUM_BUBBLE_MAX; ++i) {
-            Bubble &b = m_bubbles[i];
-            if (!b.drawn) continue;
-            paintBackground(data, b.px, b.py, b.pw, b.ph);
-            fb.markDirty(b.px, b.py, b.pw, b.ph);
-            b.drawn = false;
-        }
-        for (int i = 0; i < AQUARIUM_WEED_MAX; ++i) {
-            Seaweed &weed = m_weeds[i];
-            if (!weed.drawn) continue;
-            paintBackground(data, weed.px, weed.py, weed.pw, weed.ph);
-            fb.markDirty(weed.px, weed.py, weed.pw, weed.ph);
-            weed.drawn = false;
-        }
+        /* 先铺背景（水色渐变 + 海床 + 珊瑚 + 标题），再叠加动态对象。 */
+        paintBackground(data, 0, s_bandY0, LCD_WIDTH, BAND_H);
 
         /* 鱼：亚像素抗锯齿 + 行波摆尾（头稳尾摆）+ 俯仰 + 压缩式转身。
          * 身体中心线为基准，各字符按字号居中对齐，头部放大。 */
@@ -930,12 +801,6 @@ public:
                 }
             }
 
-            f.px = dx - mx;
-            f.py = dy - my;
-            f.pw = totalW + mx * 2;
-            f.ph = 21 + my * 2;
-            fb.markDirty(f.px, f.py, f.pw, f.ph);
-            f.drawn = true;
         }
 
         /* 气泡：抗锯齿圆环 + 左上高光弧 + 近水面淡出，浮力加速在 update 中。 */
@@ -971,11 +836,6 @@ public:
                 float hy = b.y - sinf(ang) * (r - 0.6f);
                 blendPixel(data, (int)hx, (int)hy, glint, 230);
             }
-            b.px = cx - ext;
-            b.py = cy - ext;
-            b.pw = b.ph = ext * 2 + 1;
-            fb.markDirty(b.px, b.py, b.pw, b.ph);
-            b.drawn = true;
         }
 
         /* 水草：根部固定、梢部大摆，颜色从根部深绿渐变到梢部亮绿，带侧叶。 */
@@ -986,30 +846,25 @@ public:
             int tr = (COLOR_WEED_TIP >> 11) & 0x1F, tg = (COLOR_WEED_TIP >> 5) & 0x3F, tb = COLOR_WEED_TIP & 0x1F;
             for (int seg = 0; seg < weed.height; ++seg) {
                 int py = baseY - seg;
-                if (py < 0 || py >= LCD_HEIGHT) continue;
+                if (py < s_bandY0 || py >= s_bandY0 + BAND_H) continue;
                 int swayAmp = 2 + (seg * 5) / weed.height;
                 int sway = ((int32_t)sinQ14((uint8_t)(weed.phase + seg * 3)) * swayAmp) >> 14;
                 int px = weed.baseX + sway;
                 if (px < 1 || px + 1 >= LCD_WIDTH) continue;
                 uint8_t t = (uint8_t)(seg * 255 / weed.height);
                 uint16_t c = (uint16_t)((lerp8(wr, tr, t) << 11) | (lerp8(wg, tg, t) << 5) | lerp8(wb, tb, t));
-                data[(size_t)py * LCD_WIDTH + px] = c;
+                uint16_t *row = &data[(size_t)(py - s_bandY0) * LCD_WIDTH];
+                row[px] = c;
                 if (seg < weed.height / 3) {
-                    data[(size_t)py * LCD_WIDTH + px + 1] = c;
+                    row[px + 1] = c;
                 }
                 if ((seg % 5) == 2) {
                     int leafX = px + (((seg / 5) & 1) ? 2 : -1);
                     if (leafX >= 0 && leafX < LCD_WIDTH) {
-                        data[(size_t)py * LCD_WIDTH + leafX] = c;
+                        row[leafX] = c;
                     }
                 }
             }
-            weed.px = weed.baseX - 10;
-            weed.py = baseY - weed.height - 2;
-            weed.pw = 22;
-            weed.ph = weed.height + 5;
-            fb.markDirty(weed.px, weed.py, weed.pw, weed.ph);
-            weed.drawn = true;
         }
     }
 
@@ -1031,8 +886,6 @@ private:
         int textW;             /* 满朝向时的总宽度（含头部放大） */
         int len;
         bool flip;             /* 目标朝向（带迟滞） */
-        int px, py, pw, ph;    /* 上一帧包围盒（含摆尾/俯仰/头部余量） */
-        bool drawn;
     };
 
     struct Bubble {
@@ -1042,16 +895,12 @@ private:
         float radius;          /* 当前半径，随上升缓慢膨胀 */
         uint8_t phase;
         int scale;             /* 1 小泡 / 2 大泡 */
-        int px, py, pw, ph;
-        bool drawn;
     };
 
     struct Seaweed {
         int baseX;
         int height;
         uint8_t phase;
-        int px, py, pw, ph;
-        bool drawn;
     };
 
     Fish m_fish[AQUARIUM_FISH_MAX];
@@ -1061,13 +910,13 @@ private:
     uint8_t m_lightPhase;      /* 水面焦散/珊瑚荧光共用时钟 */
 
     /* 背景 = 平滑水色渐变 + 海床暖沙过渡 + 水面焦散 + 珊瑚（无扫描线条纹）。
-     * 全部由 m_lightPhase 决定，任意脏区补绘都能得到一致画面。 */
+     * 全部由 m_lightPhase 决定，整带重绘每帧一致。 */
     void paintBackground(uint16_t *fb, int x, int y, int w, int h)
     {
         if (x < 0) { w += x; x = 0; }
-        if (y < 0) { h += y; y = 0; }
+        if (y < s_bandY0) { h -= s_bandY0 - y; y = s_bandY0; }
         if (x + w > LCD_WIDTH) w = LCD_WIDTH - x;
-        if (y + h > LCD_HEIGHT) h = LCD_HEIGHT - y;
+        if (y + h > s_bandY0 + BAND_H) h = s_bandY0 + BAND_H - y;
         if (w <= 0 || h <= 0) return;
 
         for (int py = y; py < y + h; ++py) {
@@ -1110,14 +959,14 @@ private:
                 if (r > 31) r = 31;
                 if (g > 63) g = 63;
                 if (b > 31) b = 31;
-                fb[(size_t)py * LCD_WIDTH + px] = (uint16_t)((r << 11) | (g << 5) | b);
+                fb[(size_t)(py - s_bandY0) * LCD_WIDTH + px] = (uint16_t)((r << 11) | (g << 5) | b);
             }
         }
 
-        /* 珊瑚属于背景层：随脏区一起补绘，鱼游过后不留残影。 */
+        /* 珊瑚属于背景层：整带重绘，随光相位轻摆 / 荧光呼吸。 */
         drawCorals(fb, x, y, w, h, m_lightPhase);
 
-        /* 静态标题随脏区补回，棱镜上保持高对比、少装饰。 */
+        /* 标题（只出现在顶部条带 10..20 行），棱镜上保持高对比、少装饰。 */
         if (y < 20 && y + h > 10) {
             fontDrawText(fb, "CYBER AQUARIUM", 14, 12, 1, COLOR_LABEL);
             fontDrawText(fb, "MODE A", 188, 12, 1, COLOR_LABEL);
@@ -1127,23 +976,14 @@ private:
 
 /* ======================== 屏幕刷新（Adafruit_ST7789） ======================== */
 
-static Framebuffer fb;
 static Aquarium aquarium;
 
-static void flushRect(int x, int y, int w, int h, const uint16_t *data)
+/* 整条带推送：240x120 RGB565 = 57600B，一次 setAddrWindow + writePixels。 */
+static void flushBand(int y0)
 {
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > LCD_WIDTH)  w = LCD_WIDTH - x;
-    if (y + h > LCD_HEIGHT) h = LCD_HEIGHT - y;
-    if (w <= 0 || h <= 0) return;
-
     tft.startWrite();
-    tft.setAddrWindow((uint16_t)x, (uint16_t)y, (uint16_t)w, (uint16_t)h);
-    for (int row = 0; row < h; ++row) {
-        const uint16_t *line = data + (size_t)(y + row) * LCD_WIDTH + x;
-        tft.writePixels((uint16_t *)line, (uint32_t)w);
-    }
+    tft.setAddrWindow(0, (uint16_t)y0, LCD_WIDTH, BAND_H);
+    tft.writePixels(s_band, (uint32_t)LCD_WIDTH * BAND_H);
     tft.endWrite();
 }
 
@@ -1156,14 +996,11 @@ void setup()
     Serial.begin(115200);
     delay(50);
 
-    /* 内存预算校验：帧缓冲 115200B 从堆分配，确保堆余量 > 115200 + 16KB 安全余量。 */
-    Serial.printf("[MEM] SRAM=%lu Flash=%lu freeHeap=%u\n",
+    /* 内存方案：静态条带缓冲 57600B（不调用 malloc，避免堆无 115KB 连续块）。
+     * 静态 RAM ≈ 81KB / 320KB（约 25%），剩余 240KB+ 全部留给运行时与栈。 */
+    Serial.printf("[MEM] SRAM=%lu Flash=%lu freeHeap=%u band=%u\n",
                   (unsigned long)HW_RAM_BYTES, (unsigned long)HW_FLASH_BYTES,
-                  (unsigned)ESP.getFreeHeap());
-    if (ESP.getFreeHeap() < (uint32_t)(FRAMEBUFFER_BYTES + HEAP_SAFETY_MARGIN)) {
-        Serial.println("[ERR] not enough heap for framebuffer");
-        while (true) delay(1000);
-    }
+                  (unsigned)ESP.getFreeHeap(), (unsigned)BAND_BYTES);
 
     tft.init(240, 240);
     tft.setRotation(0);
@@ -1174,21 +1011,11 @@ void setup()
     pinMode(PIN_LCD_BL, OUTPUT);
     digitalWrite(PIN_LCD_BL, HIGH);
 
-    fb.init();
-    if (fb.data() == nullptr) {
-        Serial.println("[ERR] framebuffer malloc failed");
-        while (true) delay(1000);
-    }
-    Serial.printf("[MEM] fb=%u usedHeap=%u freeHeap=%u\n",
-                  (unsigned)FRAMEBUFFER_BYTES,
-                  (unsigned)(ESP.getHeapSize() - ESP.getFreeHeap()),
-                  (unsigned)ESP.getFreeHeap());
-    aquarium.init(fb);
+    aquarium.init();
 
     lastFrameMs = millis();
     lastStatMs = lastFrameMs;
     Serial.println("[OK] Cyber Aquarium (display only) ready");
-    Serial.printf("[INFO] freeHeap=%u\n", (unsigned int)ESP.getFreeHeap());
 }
 
 void loop()
@@ -1200,16 +1027,20 @@ void loop()
         if (now - lastFrameMs > FRAME_PERIOD_MS) lastFrameMs = now;
 
         aquarium.update();
-        aquarium.render(fb);
-        fb.commit(flushRect);
+        /* 分两条带（各 240x120）依次渲染并刷到屏幕：无需 115KB 整屏帧缓冲。 */
+        for (int bandY = 0; bandY < LCD_HEIGHT; bandY += BAND_H) {
+            s_bandY0 = bandY;
+            aquarium.render();
+            flushBand(bandY);
+        }
         ++frameCount;
     }
 
     if (now - lastStatMs >= 2000) {
         unsigned long elapsed = (unsigned long)(now - lastStatMs);
         unsigned long fps = (unsigned long)frameCount * 1000UL / elapsed;
-        Serial.printf("[STAT] fps=%lu dirtyRects=%d freeHeap=%u minFreeHeap=%u\n",
-                      fps, fb.dirtyCount(), (unsigned int)ESP.getFreeHeap(),
+        Serial.printf("[STAT] fps=%lu freeHeap=%u minFreeHeap=%u\n",
+                      fps, (unsigned int)ESP.getFreeHeap(),
                       (unsigned int)ESP.getMinFreeHeap());
         frameCount = 0;
         lastStatMs = now;
